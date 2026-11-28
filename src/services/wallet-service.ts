@@ -2,8 +2,11 @@ import {
   mnemonicNew,
   mnemonicToWalletKey,
   mnemonicValidate,
+  keyPairFromSeed,
   KeyPair,
 } from '@ton/crypto';
+
+import { createHmac, pbkdf2Sync } from 'crypto';
 
 import {
   WalletContractV4,
@@ -332,9 +335,7 @@ export class WalletService {
     v5: DerivedWallet;
   }> {
     const words = this.normalizeMnemonic(mnemonicPhrase);
-    await this.assertSupportedMnemonic(words);
-
-    const keyPair = await mnemonicToWalletKey(words);
+    const keyPair = await this.mnemonicToKeyPair(words);
 
     const v4Contract = this.createV4Wallet(
       keyPair.publicKey
@@ -533,23 +534,47 @@ export class WalletService {
   }
 
   /**
-   * 24-word phrases keep the original behaviour (no extra validation).
+   * Single place that turns a phrase into a key pair.
    *
-   * 12-word phrases are only accepted if they are valid TON-format
-   * mnemonics, because they are derived with the same
-   * mnemonicToWalletKey() as 24-word phrases. A 12-word phrase that is
-   * NOT a TON-format mnemonic (e.g. a BIP39 phrase) would silently
-   * derive a different, wrong address, so it is rejected instead.
+   * - 24 words: unchanged (mnemonicToWalletKey, exactly as before).
+   * - 12 words, TON-format (mnemonicValidate passes): mnemonicToWalletKey.
+   * - 12 words, otherwise: treated as BIP39 (Tonkeeper / Trust style),
+   *   derived with SLIP-10 ed25519 at m/44'/607'/0'.
+   *
+   * The choice depends only on the words, so the same stored phrase
+   * always yields the same key pair at import, detection and signing.
    */
-  private async assertSupportedMnemonic(
+  private async mnemonicToKeyPair(
     words: string[]
-  ): Promise<void> {
+  ): Promise<KeyPair> {
     if (words.length === 12 && !(await mnemonicValidate(words))) {
-      throw new Error(
-        'Invalid 12-word phrase: not a valid TON recovery phrase. ' +
-        'Check for typos, or use a 24-word phrase.'
-      );
+      if (!words.every((w) => /^[a-z]+$/.test(w))) {
+        throw new Error('Invalid 12-word phrase: words must be letters only');
+      }
+      return this.bip39ToKeyPair(words);
     }
+
+    return mnemonicToWalletKey(words);
+  }
+
+  private bip39ToKeyPair(words: string[]): KeyPair {
+    const seed = pbkdf2Sync(
+      words.join(' ').normalize('NFKD'),
+      'mnemonic',
+      2048,
+      64,
+      'sha512'
+    );
+
+    let I = createHmac('sha512', 'ed25519 seed').update(seed).digest();
+    for (const index of [44, 607, 0]) {
+      const data = Buffer.alloc(37);
+      I.copy(data, 1, 0, 32);
+      data.writeUInt32BE((index | 0x80000000) >>> 0, 33);
+      I = createHmac('sha512', I.subarray(32)).update(data).digest();
+    }
+
+    return keyPairFromSeed(I.subarray(0, 32));
   }
 
   private mnemonicToString(
@@ -650,13 +675,11 @@ export class WalletService {
         mnemonicPhrase
       );
 
-    await this.assertSupportedMnemonic(words);
-
     const normalizedMnemonic =
       this.mnemonicToString(words);
 
     const keyPair =
-      await mnemonicToWalletKey(words);
+      await this.mnemonicToKeyPair(words);
 
     let version: WalletVersion;
 
@@ -767,6 +790,7 @@ export class WalletService {
   // KEYPAIR
   // ===========================================================================
 
+  
   /**
    * Get keypair for a specific wallet document.
    */
@@ -800,7 +824,7 @@ export class WalletService {
         mnemonicPhrase
       );
 
-    return mnemonicToWalletKey(words);
+    return this.mnemonicToKeyPair(words);
   }
 
   // ===========================================================================
@@ -872,7 +896,7 @@ export class WalletService {
       'Unable to determine wallet version from stored address'
     );
   }
-
+  
   // ===========================================================================
   // BALANCES
   // ===========================================================================
@@ -1399,6 +1423,9 @@ export class WalletService {
 
 
   // ===========================================================================
+  // SAFE SEQNO RESOLUTION
+  // ===========================================================================
+        // ===========================================================================
   // SAFE SEQNO RESOLUTION
   // ===========================================================================
 
