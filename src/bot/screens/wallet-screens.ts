@@ -231,7 +231,7 @@ export async function handleImportVersionSelect(
   await render(userId, chatId, [
     stepHeader('IMPORT WALLET', 'step 2 — recovery phrase'),
     '',
-    `Paste your 24-word recovery phrase below.`,
+    `Paste your 12 or 24-word recovery phrase below.`,
     '',
     `<i>This adds a NEW wallet — your existing wallets stay untouched.</i>`,
   ].join('\n'), keyboards.cancelKeyboard('account'), { withImage: true });
@@ -242,8 +242,8 @@ export async function handleImportMnemonic(userId: number, chatId: number, text:
   if (!user || user.state !== 'import_mnemonic_input') return;
 
   const words = text.trim().split(/\s+/);
-  if (words.length !== 24) {
-    await toast(userId, chatId, `❌ That\u2019s ${words.length} words — the phrase needs exactly 24.`, keyboards.cancelKeyboard('account'));
+  if (words.length !== 12 && words.length !== 24) {
+    await toast(userId, chatId, `❌ That\u2019s ${words.length} words — the phrase needs exactly 12 or 24.`, keyboards.cancelKeyboard('account'));
     return;
   }
 
@@ -357,4 +357,5 @@ async function finalizeWalletImport(
     `<i>It is now your active wallet.</i>`,
   ].join('\n'), keyboards.backKeyboard('account'), { withImage: true });
     }
-    
+
+                      
