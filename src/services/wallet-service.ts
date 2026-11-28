@@ -1,6 +1,7 @@
 import {
   mnemonicNew,
   mnemonicToWalletKey,
+  mnemonicValidate,
   KeyPair,
 } from '@ton/crypto';
 
@@ -331,6 +332,7 @@ export class WalletService {
     v5: DerivedWallet;
   }> {
     const words = this.normalizeMnemonic(mnemonicPhrase);
+    await this.assertSupportedMnemonic(words);
 
     const keyPair = await mnemonicToWalletKey(words);
 
@@ -521,13 +523,33 @@ export class WalletService {
       .toLowerCase()
       .split(/\s+/);
 
-    if (words.length !== 24) {
+    if (words.length !== 12 && words.length !== 24) {
       throw new Error(
-        'Invalid mnemonic: must contain exactly 24 words'
+        'Invalid mnemonic: must contain exactly 12 or 24 words'
       );
     }
 
     return words;
+  }
+
+  /**
+   * 24-word phrases keep the original behaviour (no extra validation).
+   *
+   * 12-word phrases are only accepted if they are valid TON-format
+   * mnemonics, because they are derived with the same
+   * mnemonicToWalletKey() as 24-word phrases. A 12-word phrase that is
+   * NOT a TON-format mnemonic (e.g. a BIP39 phrase) would silently
+   * derive a different, wrong address, so it is rejected instead.
+   */
+  private async assertSupportedMnemonic(
+    words: string[]
+  ): Promise<void> {
+    if (words.length === 12 && !(await mnemonicValidate(words))) {
+      throw new Error(
+        'Invalid 12-word phrase: not a valid TON recovery phrase. ' +
+        'Check for typos, or use a 24-word phrase.'
+      );
+    }
   }
 
   private mnemonicToString(
@@ -627,6 +649,8 @@ export class WalletService {
       this.normalizeMnemonic(
         mnemonicPhrase
       );
+
+    await this.assertSupportedMnemonic(words);
 
     const normalizedMnemonic =
       this.mnemonicToString(words);
@@ -1629,4 +1653,4 @@ export class WalletService {
     };
   }
       }
-                                    
+
