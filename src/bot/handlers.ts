@@ -37,6 +37,22 @@ export async function handleStart(msg: TelegramBot.Message): Promise<void> {
     { $set: { lastBotMessageId: null, lastMessageWasPhoto: false } },
   ).catch(() => {});
 
+  // Also sweep the most recent message IDs before this /start. This removes
+  // orphaned old menus (e.g. ones sent before the saved ID was tracked) that
+  // the Bot API cannot list. Failures (already deleted / not ours) are ignored.
+  const SWEEP_COUNT = 50;
+  const { getBot: getBotForSweep } = await import('./context');
+  const sweepBot = getBotForSweep();
+  const ids: number[] = [];
+  for (let id = msg.message_id - 1; id > 0 && ids.length < SWEEP_COUNT; id--) {
+    if (id !== prevId) ids.push(id);
+  }
+  for (let i = 0; i < ids.length; i += 10) {
+    await Promise.allSettled(
+      ids.slice(i, i + 10).map((id) => sweepBot.deleteMessage(msg.chat.id, id)),
+    );
+  }
+
   await showMainMenu(user.telegramId, msg.chat.id);
 }
 
@@ -330,4 +346,4 @@ export async function delUserMsg(msg: TelegramBot.Message): Promise<void> {
      }
 
 
-                                                             
+     
