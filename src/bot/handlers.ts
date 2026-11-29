@@ -4,6 +4,7 @@
  * and re-exports the public API expected by bot/index.ts and app.ts.
  */
 import { TelegramBot, config, getOrCreateUser, setBot, clearState } from './context';
+import { User } from '../models/User';
 import { showMainMenu, restoreLastAction } from './screens/main-menu';
 import * as swapScreens from './screens/swap-screens';
 import * as transferScreens from './screens/transfer-screens';
@@ -20,6 +21,22 @@ export { setBot, showMainMenu };
 
 export async function handleStart(msg: TelegramBot.Message): Promise<void> {
   const user = await getOrCreateUser(msg);
+
+  // /start always sends a FRESH menu: delete the previous bot message (if any)
+  // and clear the saved reference so render() sends instead of editing.
+  // All other screens keep editing in place as before.
+  const prevId = user.lastBotMessageId;
+  if (prevId) {
+    try {
+      const { getBot } = await import('./context');
+      await getBot().deleteMessage(msg.chat.id, prevId);
+    } catch { /* already deleted / too old — ignore */ }
+  }
+  await User.updateOne(
+    { telegramId: user.telegramId },
+    { $set: { lastBotMessageId: null, lastMessageWasPhoto: false } },
+  ).catch(() => {});
+
   await showMainMenu(user.telegramId, msg.chat.id);
 }
 
@@ -312,4 +329,5 @@ export async function delUserMsg(msg: TelegramBot.Message): Promise<void> {
   } catch { /* ignore */ }
      }
 
-   
+
+                                                             
