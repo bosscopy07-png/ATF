@@ -513,7 +513,6 @@ export class MultiTokenSwapService {
 
     const prePlan = FeeEngine.planSwapFees(direction, amountBase, BigInt(preQuote.askUnits));
 
-    
      // Pin the fee-adjusted quote to the router chosen by the gross quote so
     // both quotes (and the builder) share one router configuration.
     let quote: SwapQuote;
@@ -848,7 +847,6 @@ export class MultiTokenSwapService {
         }
       );
 
-      
       /* ── BROADCAST (the only point of no return) ── */
       broadcastAttempted = true;
       const txHash = await this.wallets.sendTonFromWalletAddress(
@@ -941,8 +939,7 @@ export class MultiTokenSwapService {
 
       throw error;
     }
-  }
-
+      }
   /**
    * Send the platform TON advance to the EXACT wallet and record it against
    * this swap. Serialised across the platform admin wallet so two advances
@@ -1208,5 +1205,5 @@ export class MultiTokenSwapService {
   }
 }
 
+
     
-         }
