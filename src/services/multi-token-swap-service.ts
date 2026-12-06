@@ -35,6 +35,7 @@ import { SwapIdempotency } from '../models/SwapIdempotency';
 import { WalletService, BroadcastOutcomeUnknownError } from './wallet-service';
 import { AdminWalletService } from './admin-wallet-service';
 import { STONFiAdapter, SwapQuote } from './stonfi-adapter';
+import { StonfiQuoteError, userMessageFor } from './stonfi-errors';
 import { GasRecoveryService } from './gas-recovery-service';
 import { TokenRegistry, TokenRef } from './token-registry';
 import {
@@ -163,11 +164,13 @@ function dec(base: bigint, decimals: number): string {
   return Precision.fromBaseUnits(base, decimals);
 }
 
-/** HTTP statuses / messages from STON.fi that mean "this pair has no route". */
-function looksLikeNoRoute(message: string): boolean {
-  return /HTTP 400|HTTP 404|no route|route not found|pair|not found|insufficient liquidity|unsupported/i.test(
-    message || ''
-  );
+/**
+ * True ONLY when STON.fi's independent pool lookup confirmed there is no pool.
+ * A bare HTTP 400 / "pair" / 1010 from the simulator is not proof (router
+ * resolution, asset representation or API compatibility can cause it too).
+ */
+function looksLikeNoRoute(err: unknown): boolean {
+  return err instanceof StonfiQuoteError && err.kind === 'pool_not_found' && err.confirmedNoPool;
 }
 
 /* ─────────────────────────────────────────────
@@ -411,12 +414,8 @@ export class MultiTokenSwapService {
       await this.stonfi.getQuote(offer, ask, probeUnits.toString(), this.slippage());
       return 'ok';
     } catch (err: any) {
-      const msg = String(err?.message || err);
-      // A transport-level failure is not evidence about the route.
-      if (/timeout|timed out|ECONN|ENOTFOUND|socket|HTTP 5\d\d|fetch failed|network/i.test(msg)) {
-        return 'unknown';
-      }
-      return looksLikeNoRoute(msg) ? 'no_route' : 'unknown';
+      // Only a confirmed missing pool is 'no_route'; everything else is 'unknown'.
+      return looksLikeNoRoute(err) ? 'no_route' : 'unknown';
     }
   }
 
@@ -505,13 +504,33 @@ export class MultiTokenSwapService {
     try {
       preQuote = await this.stonfi.getQuote(offer, ask, amountBase.toString(), slip);
     } catch (err: any) {
-      if (looksLikeNoRoute(String(err?.message))) throw new NoRouteError(token.symbol);
+      if (looksLikeNoRoute(err)) throw new NoRouteError(token.symbol);
+      if (err instanceof StonfiQuoteError) {
+        throw new Error(userMessageFor(err.kind, token.symbol, err.confirmedNoPool));
+      }
       throw err;
     }
 
     const prePlan = FeeEngine.planSwapFees(direction, amountBase, BigInt(preQuote.askUnits));
 
-    const quote = await this.stonfi.getQuote(offer, ask, prePlan.netInputBase.toString(), slip);
+    
+     // Pin the fee-adjusted quote to the router chosen by the gross quote so
+    // both quotes (and the builder) share one router configuration.
+    let quote: SwapQuote;
+    try {
+      quote = await this.stonfi.getQuote(
+        offer, ask, prePlan.netInputBase.toString(), slip,
+        { routerAddress: preQuote.routerAddress }
+      );
+    } catch (err: any) {
+      if (err instanceof StonfiQuoteError) {
+        throw new Error(userMessageFor(err.kind, token.symbol, err.confirmedNoPool));
+      }
+      throw err;
+    }
+    if (quote.routerAddress !== preQuote.routerAddress) {
+      throw new Error('Quote router changed while preparing. Please try again.');
+    }
     const plan = FeeEngine.planSwapFees(direction, amountBase, BigInt(quote.askUnits));
 
     // The net input the DEX will see must equal the plan (no drift).
@@ -829,6 +848,7 @@ export class MultiTokenSwapService {
         }
       );
 
+      
       /* ── BROADCAST (the only point of no return) ── */
       broadcastAttempted = true;
       const txHash = await this.wallets.sendTonFromWalletAddress(
@@ -1189,3 +1209,4 @@ export class MultiTokenSwapService {
 }
 
     
+         }
