@@ -1,7 +1,9 @@
 import { StonApiClient } from '@ston-fi/api';
 import { dexFactory } from '@ston-fi/sdk';
 import { TonClient, Address } from '@ton/ton';
+import axios from 'axios';
 import { config } from '../config';
+import { classifyStonfiError, StonfiQuoteError } from './stonfi-errors';
 
 export interface SwapQuote {
   offerAddress: string;
@@ -79,7 +81,8 @@ export class STONFiAdapter {
     offerAddress: string,
     askAddress: string,
     offerUnits: string,
-    slippageTolerance: string = '0.01'
+    slippageTolerance: string = '0.01',
+    opts: { routerAddress?: string } = {}
   ): Promise<SwapQuote> {
     const offer = normalizeAsset(offerAddress);
     const ask = normalizeAsset(askAddress);
@@ -109,6 +112,7 @@ export class STONFiAdapter {
         askAddress: apiAskAddress,
         offerUnits,
         slippageTolerance,
+        ...(opts.routerAddress ? { routerAddress: opts.routerAddress } : {}),
       }) as any;
 
       if (!result) throw new Error('STON.fi returned an empty simulation response');
@@ -120,7 +124,7 @@ export class STONFiAdapter {
         result.router?.ptonMasterAddress ||
         result.ptonMasterAddress ||
         result.pton_master_address ||
-        PTON_MASTER_ADDRESS;
+        '';
 
       const returnedOfferUnits = String(result.offerUnits ?? result.offer_units ?? offerUnits);
       const askUnits = String(result.askUnits ?? result.ask_units ?? '');
@@ -169,19 +173,103 @@ export class STONFiAdapter {
         responseData || error?.message
       );
 
-      if (status === 400) {
-        throw new Error(
-          `STON.fi rejected the swap (HTTP 400). ` +
-          `Pair: ${apiOfferAddress} -> ${apiAskAddress}. ` +
-          `Amount: ${offerUnits}. API: ${apiMessage}`
-        );
+      const kind = classifyStonfiError({
+        status,
+        message: apiMessage,
+        offerIsNative: isNativeGram(offer),
+        askIsNative: isNativeGram(ask),
+      });
+
+      // 1010 from the simulator is per-router and unconfirmed. Before anyone
+      // concludes "no liquidity", ask STON.fi's pool API (official endpoint).
+      if (kind === 'pool_not_found' && !opts.routerAddress) {
+        const pool = await this.findPool(apiOfferAddress, apiAskAddress);
+        if (pool === 'none') {
+          throw new StonfiQuoteError(
+            `STON.fi has no pool for ${apiOfferAddress} -> ${apiAskAddress} (confirmed via pool lookup). API: ${apiMessage}`,
+            'pool_not_found', status, true);
+        }
+        if (pool && pool !== 'unknown') {
+          // A pool exists: pin the simulation to the router that owns it.
+          console.warn(`[STON.fi] simulate failed but pool exists on router ${pool.routerAddress}; retrying pinned to it`);
+          return this.getQuote(offerAddress, askAddress, offerUnits, slippageTolerance, { routerAddress: pool.routerAddress });
+        }
       }
-      throw new Error(
-        `STON.fi request failed. ` +
-        `Pair: ${apiOfferAddress} -> ${apiAskAddress}. ` +
-        `API: ${apiMessage}`
-      );
+
+      throw new StonfiQuoteError(
+        `STON.fi quote failed (${kind}${status ? `, HTTP ${status}` : ''}). ` +
+          `Pair: ${apiOfferAddress} -> ${apiAskAddress}. Amount: ${offerUnits}. API: ${apiMessage}`,
+        kind, status, false);
     }
+  }
+
+  /**
+   * Independent pool lookup via STON.fi's documented
+   * GET /v1/pools/by_market/{asset0}/{asset1}. Native TON is looked up under
+   * every pTON master the API lists as a router, since pools are keyed by the
+   * router's pTON, not by the zero address.
+   */
+  private async findPool(
+    a: string, b: string
+  ): Promise<'none' | 'unknown' | { routerAddress: string; poolAddress: string }> {
+    const root = String(config.stonfiApiUrl || 'https://api.ston.fi').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+    const get = async (path: string) =>
+      (await axios.get(`${root}${path}`, { timeout: 10_000, headers: { Accept: 'application/json' } })).data;
+    try {
+      const routers: any[] = ((await get('/v1/routers')) as any)?.router_list ?? [];
+      const nativeAssets = new Set<string>();
+      for (const r of routers) {
+        const p = r.pton_master_address ?? r.ptonMasterAddress;
+        if (p) nativeAssets.add(String(p));
+      }
+      const candidatesA = isNativeGram(a) ? [...nativeAssets] : [a];
+      const candidatesB = isNativeGram(b) ? [...nativeAssets] : [b];
+      if (!candidatesA.length || !candidatesB.length) return 'unknown';
+      let sawDefinitiveEmpty = false;
+      for (const x of candidatesA) for (const y of candidatesB) {
+        try {
+          const pools: any[] = ((await get(`/v1/pools/by_market/${encodeURIComponent(x)}/${encodeURIComponent(y)}`)) as any)?.pool_list ?? [];
+          const live = pools.find((p) => !p.deprecated && p.router_address && p.address);
+          if (live) return { routerAddress: String(live.router_address), poolAddress: String(live.address) };
+          sawDefinitiveEmpty = true;
+        } catch (e: any) {
+          if (e?.response?.status !== 404) return 'unknown';
+          sawDefinitiveEmpty = true;
+        }
+      }
+      return sawDefinitiveEmpty ? 'none' : 'unknown';
+    } catch {
+      return 'unknown'; // lookup itself failed: not evidence either way
+    }
+  }
+
+  /** Router config exactly as STON.fi reports it for the quoted router. */
+  private async resolveRouterInfo(quote: SwapQuote): Promise<any> {
+    let major = quote.routerMajorVersion;
+    let minor: any = quote.routerMinorVersion;
+    let type = quote.routerType;
+    let pton = quote.ptonMasterAddress;
+
+    if (!major || minor === undefined || !type || !pton) {
+      const info: any = await (this.apiClient as any).getRouter?.(quote.routerAddress).catch(() => undefined);
+      major = major ?? (Number(info?.majorVersion ?? info?.major_version) || undefined);
+      minor = minor ?? info?.minorVersion ?? info?.minor_version;
+      type = type ?? info?.routerType ?? info?.router_type;
+      pton = pton || info?.ptonMasterAddress || info?.pton_master_address;
+    }
+    if (!major || minor === undefined || !type || !pton) {
+      // Never guess a version: a wrong class is rejected by the SDK / on-chain.
+      throw new StonfiQuoteError(
+        `Router ${quote.routerAddress} did not report version/type/pTON; refusing to guess.`,
+        'unsupported_router');
+    }
+    return {
+      address: quote.routerAddress,
+      ptonMasterAddress: pton,
+      majorVersion: major,
+      minorVersion: Number(minor),
+      routerType: type,
+    };
   }
 
   async buildSwapTransaction(
@@ -282,15 +370,8 @@ export class STONFiAdapter {
     if (!userWalletAddress) throw new Error('User wallet address is required');
     if (!quote.routerAddress) throw new Error('Swap quote is missing router address');
 
-    const ptonMasterAddress: string = quote.ptonMasterAddress || PTON_MASTER_ADDRESS;
-
-    const routerInfo: any = {
-      address: quote.routerAddress,
-      ptonMasterAddress,
-      majorVersion: quote.routerMajorVersion ?? 2,
-      minorVersion: quote.routerMinorVersion ?? (quote.routerMajorVersion === 1 ? 0 : 1),
-      routerType: quote.routerType ?? 'ConstantProduct',
-    };
+    const routerInfo: any = await this.resolveRouterInfo(quote);
+    const ptonMasterAddress: string = routerInfo.ptonMasterAddress;
 
     const dexContracts: any = dexFactory(routerInfo);
     const router = this.tonClient.open(dexContracts.Router.create(routerInfo.address));
@@ -346,4 +427,5 @@ export class STONFiAdapter {
   }
   }
 
-      
+
+          
