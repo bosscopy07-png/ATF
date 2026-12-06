@@ -463,7 +463,7 @@ export class WalletAssetDiscoveryService {
           status >= 200 && status < 300,
       });
 
-    const hasKey = !!config.tonApiKey;
+    const hasKey = !!this.indexerKey() && !this.indexerKeyRejected;
 
     try {
       return await attempt(hasKey);
@@ -471,10 +471,13 @@ export class WalletAssetDiscoveryService {
       const status = error?.response?.status;
 
       if (hasKey && (status === 401 || status === 403)) {
+        // Remember the rejection: skip the doomed authenticated attempt (and
+        // the repeated warning) for the rest of the process.
+        this.indexerKeyRejected = true;
         console.warn(
           '[WalletAssetDiscovery] Indexer key rejected ' +
-            `(${status}); retrying without credentials. ` +
-            'Update TON_API_KEY.'
+            `(${status}) by ${this.indexerBaseUrl}; continuing without credentials. ` +
+            'Set TON_INDEXER_API_KEY to a valid tonapi.io key (a toncenter/RPC key is not valid here).'
         );
 
         return await attempt(false);
@@ -484,6 +487,19 @@ export class WalletAssetDiscoveryService {
     }
   }
 
+  private indexerKeyRejected = false;
+
+  /**
+   * Indexer (tonapi.io) key. TON_INDEXER_API_KEY wins; TON_API_KEY is only a
+   * fallback and is often a toncenter key that tonapi rejects. Quotes and a
+   * leading "Bearer " are stripped so a pasted value works.
+   */
+  private indexerKey(): string | undefined {
+    const raw = process.env.TON_INDEXER_API_KEY || config.tonApiKey || '';
+    const k = raw.trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '').trim();
+    return k || undefined;
+  }
+
   private indexerHeaders(
     authenticated = true,
   ): Record<string, string> {
@@ -491,8 +507,9 @@ export class WalletAssetDiscoveryService {
       Accept: 'application/json',
     };
 
-    if (authenticated && config.tonApiKey) {
-      headers.Authorization = `Bearer ${config.tonApiKey}`;
+    const key = this.indexerKey();
+    if (authenticated && key) {
+      headers.Authorization = `Bearer ${key}`;
     }
 
     return headers;
@@ -534,4 +551,5 @@ export class WalletAssetDiscoveryService {
     return metadata;
   }
     }
+
     
